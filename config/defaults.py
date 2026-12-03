@@ -40,6 +40,12 @@ C.FONT = "assets/Hack-Regular.ttf"
 # font size for text subscriptions
 C.FONTSIZE = 11
 
+# Path to the directory containing camera videos
+C.PATH_CAMERAS = '/mnt/nas01/vol01/EmeryVillage/Mobility/Intersections/Cameras'
+
+# Path to the database file
+C.PATH_DATABASE = 'data/viewsai.sqlite'
+
 ################################################################################
 # MOT (single camera tracking) config
 ################################################################################

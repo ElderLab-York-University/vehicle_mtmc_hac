@@ -132,7 +132,10 @@ class AttributeExtractorMixed:
 
         # run prediction for generic models (sklearn) on reid embeddings
         for attr, model in self.models_reid_generic.items():
-            result[attr] = list(model.predict(X_reid))
+            Y = model.decision_function(X_reid)
+            norm_Y = np.linalg.norm(Y, axis=1, keepdims=True)
+            Y /= np.where(norm_Y == 0.0, 1.0, norm_Y)
+            result[attr] = Y
 
         # predict from reid embeddings using torch FCNN networks (if any)
         if self.reid_extractor is not None:
