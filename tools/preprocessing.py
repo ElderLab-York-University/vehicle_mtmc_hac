@@ -2,6 +2,8 @@ import numpy as np
 import torch
 import torchvision
 import torchvision.transforms as T
+from torchvision.ops import roi_align
+from torchvision.transforms.v2 import functional as F
 
 
 def extract_image_patch(image, bbox, patch_shape=None):
@@ -65,32 +67,22 @@ def extract_image_patch(image, bbox, patch_shape=None):
     return image
 
 
-def create_extractor(extractor_class, batch_size=32, image_shape=(224, 224), **kwargs):
+def create_extractor(device, extractor_class, image_shape=(224, 224), **kwargs):
     image_encoder = extractor_class(**kwargs)
-    img_transform = T.Compose([T.ToTensor(), T.Normalize(
-        [0.485, 0.456, 0.406], [0.229, 0.224, 0.225])])
-    version = list(map(int, torchvision.__version__.split(".")[:2]))
-    if version[0] == 0 and version[1] < 13:
-        patch_transform = T.Resize(image_shape, interpolation=3)
-    else:
-        patch_transform = T.Resize(
-            image_shape, interpolation=T.InterpolationMode.BICUBIC)
+    normalize = T.Normalize(
+        [0.485, 0.456, 0.406],
+        [0.229, 0.224, 0.225]
+    )
 
     def encoder(image, boxes):
         if len(boxes) == 0:
-            return np.array([])
-        image = img_transform(image)
-        image_patches = []
-        for box in boxes:
-            patch = extract_image_patch(image, box)
-            if patch is None:
-                print("WARNING: Failed to extract image patch: %s." % str(box))
-                patch = torch.rand((3, image_shape[0], image_shape[1]))
-            patch = patch_transform(patch)
-            image_patches.append(patch)
+            return torch.tensor([], device=device)
 
-        image_patches = torch.stack(image_patches)
-        return image_encoder(image_patches, batch_size)
+        image = normalize(image).unsqueeze(0)
+        boxes = torch.tensor([[0] + box for box in boxes], device=device)
+        crops = roi_align(image, boxes, image_shape, aligned=True)
+
+        return image_encoder(crops)
 
     return encoder
 
@@ -98,6 +90,4 @@ def create_extractor(extractor_class, batch_size=32, image_shape=(224, 224), **k
 def fliplr(img):
     """ flip a batch of images horizontally """
     # N x C x H x W
-    inv_idx = torch.arange(img.size(3) - 1, -1, -1).long()
-    img_flip = img.index_select(3, inv_idx)
-    return img_flip
+    return F.horizontal_flip(img)

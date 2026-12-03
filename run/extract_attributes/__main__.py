@@ -22,7 +22,9 @@ from viewsai_database import Database
 
 import cv2 as cv
 import numpy as np
+
 import torch
+from torchcodec.decoders import VideoDecoder
 
 from tqdm import tqdm
 from yacs.config import CfgNode
@@ -47,9 +49,13 @@ ORDER BY "location", "period", "camera", "video_name"
 """.strip()
 
 
+QUERY_VIDEO_COUNT = "SELECT COUNT(*) FROM Video"
+
+
 QUERY_DETECTIONS = """
 SELECT
     Detection."id" AS "detection_id",
+    (Detection."frame_number" - 1) AS "frame_number",
     "score",
     "category",
     "x1", "y1",
@@ -58,31 +64,26 @@ FROM Detection
 INNER JOIN Tracklet ON Tracklet."id" = Detection."track_id"
 INNER JOIN Video ON Video."id" = Tracklet."video_id"
 WHERE Video."id" = ?
-  AND Detection."frame_number" = ?
 ORDER BY "frame_number"
 """.strip()
 
 INSERT_ATTRIBUTES = f"""
 INSERT INTO "Attributes" (
   "detection_id",
+  "appearance",
   "color",
   "type"
 )
-VALUES ({', '.join('?' * 3)})
+VALUES ({', '.join('?' * 4)})
 """
 
 
 class AttributeExtractor:
     r'''Extract static attributes and re-ID features for detections.
     '''
-    def __init__(self, cfg: CfgNode):
+    def __init__(self, device: torch.device, cfg: CfgNode):
         r'''Create a new attribute extractor.
         '''
-        if len(cfg.SYSTEM.GPU_IDS) == 0:
-            device = torch.device("cpu")
-        else:
-            device = torch.device(f"cuda:{min(map(int, cfg.SYSTEM.GPU_IDS))}")
-
         reid_model = load_model_from_opts(
             cfg.MOT.REID_MODEL_OPTS,
             ckpt=cfg.MOT.REID_MODEL_CKPT,
@@ -96,8 +97,8 @@ class AttributeExtractor:
         reid_model.eval()
 
         self.reid_extractor = create_extractor(
+            device,
             FeatureExtractor,
-            batch_size=cfg.MOT.REID_BATCHSIZE,
             model=reid_model,
         )
 
@@ -115,47 +116,36 @@ class AttributeExtractor:
             cfg.MOT.ATTRIBUTE_INFER_BATCHSIZE,
         )
 
-    def extract(self, frame: np.ndarray, detections: list[Detection]):
+
+    def extract(self, frame: torch.Tensor, detections: list[Detection]):
         r'''Extract static attributes for detections in a BGR uint8 image.
         '''
-        # The image transforms used by the extractors expect RGB.
-        rgb_frame = np.ascontiguousarray(frame[:, :, ::-1])
-        boxes = [detection.tlwh.tolist() for detection in detections]
-        features = self.reid_extractor(rgb_frame, boxes)
-        features_tensor = torch.as_tensor(features)
+        boxes = [detection.corners for detection in detections]
+        features = self.reid_extractor(frame, boxes).cpu()
 
-        attributes = self.attribute_extractor(rgb_frame, boxes, features_tensor)
+        attributes = self.attribute_extractor(frame, boxes, features)
 
         for index, detection in enumerate(detections):
-            detection.feature = features[index]
-            detection.static_attributes = {name: values[index] for name, values in attributes.items()}
+            detection.appearance = features[index].numpy(force=True)
+            detection.attributes = {name: values[index] for name, values in attributes.items()}
 
         return detections
 
 
-def loadVideo(path):
-    r'''Load a video's frames.
-    '''
-    video = cv.VideoCapture(str(path))
-    while True:
-        (ok, frame) = video.read()
-        if not ok:
-            return
-
-        yield frame
-
-
-def queryDetections(database, video_id, frame_number):
+def queryDetections(database, video_id):
     r'''Return the detection bounding boxes in a particular video frame, along with their ID's.
     '''
+    current_frame = 0
     detections = list()
-    for (id, score, category, x1, y1, x2, y2) in database(QUERY_DETECTIONS, (video_id, frame_number)):
-        bounding_box = [x1, y1, x2 - x1, y2 - y1]
-        detection = Detection(bounding_box, score, category)
-        detection.id = id
-        detections.append(detection)
+    for (id, frame_number, score, category, x1, y1, x2, y2) in database(QUERY_DETECTIONS, (video_id,)):
+        if frame_number != current_frame:
+            yield (current_frame, detections)
+            current_frame = frame_number
+            detections = list()
 
-    return detections
+        detections.append(Detection(id, [x1, y1, x2, y2], score, category))
+
+    yield (current_frame, detections)
 
 
 def saveCrop(detection, frame):
@@ -171,33 +161,45 @@ def saveCrop(detection, frame):
 def extractFeatures(database, cfg, overwrite):
     r'''Extract appearance vector and attributes from detected vehicles, writing results to the database.
     '''
+    if len(cfg.SYSTEM.GPU_IDS) == 0:
+        device = torch.device("cpu")
+    else:
+        device = torch.device(f"cuda:{min(map(int, cfg.SYSTEM.GPU_IDS))}")
+
     path_cameras = Path(cfg.PATH_CAMERAS)
 
     print('Loading attribute extractor...')
-    attributes = AttributeExtractor(cfg)
+    attributes = AttributeExtractor(device, cfg)
 
     if overwrite:
         with database:
             database('DELETE FROM "Attributes"')
 
     print('Querying database...')
-    with tqdm(desc='Querying') as pbar:
-        for (video_id, location, period, camera, video_name) in database(QUERY_VIDEOS):
-            with database:
-                path_video = path_cameras / location / period / f'{camera:02}' / f'{video_name}.mp4'
-                for (frame_number, frame) in zip(count(1), loadVideo(path_video)):
-                    detections = queryDetections(database, video_id, frame_number)
+    (len_videos,) = database(QUERY_VIDEO_COUNT).fetchone()
+    for (video_id, location, period, camera, video_name) in tqdm(database(QUERY_VIDEOS), total=len_videos, desc='Videos', position=0):
+        with database:
+            video = VideoDecoder(path_cameras / location / period / f'{camera:02}' / f'{video_name}.mp4', device=device, output_dtype=torch.float32)
+            len_video = len(video)
+
+            with tqdm(total=len_video, desc=video_name, position=1, leave=False) as video_bar:
+                for (frame_number, detections) in queryDetections(database, video_id):
+                    video_bar.n = min(frame_number, len_video)
+                    video_bar.refresh()
+
+                    if frame_number >= len_video:
+                        break
+
                     if not detections:
                         continue
 
-                    attributes.extract(frame, detections)
+                    attributes.extract(video[frame_number], detections)
 
                     for detection in detections:
-                        vehicle_color = detection.static_attributes['color']
-                        vehicle_type = detection.static_attributes['type']
-                        database(INSERT_ATTRIBUTES, (detection.id, vehicle_color.tobytes(), vehicle_type.tobytes()))
-
-                    pbar.update(1)
+                        vehicle_appearance = detection.appearance
+                        vehicle_color = detection.attributes['color']
+                        vehicle_type = detection.attributes['type']
+                        database(INSERT_ATTRIBUTES, (detection.id, vehicle_appearance.tobytes(), vehicle_color.tobytes(), vehicle_type.tobytes()))
 
 
 def main():

@@ -29,9 +29,9 @@ class Detection(object):
         A feature vector that describes the object contained in this image.
 
     """
-
-    def __init__(self, tlwh, confidence, class_idx, feature=None):
-        self.tlwh = np.asarray(tlwh, dtype=np.float32)
+    def __init__(self, id, corners, confidence, class_idx, feature=None):
+        self.id = id
+        self.corners = corners
         self.confidence = float(confidence)
         self.class_index = class_idx
         self.feature = np.asarray(feature, dtype=np.float32)
