@@ -31,21 +31,21 @@ from yacs.config import CfgNode
 
 from argparse import ArgumentParser
 from contextlib import closing
-from itertools import count
+from itertools import batched
 from pathlib import Path
 
 
 QUERY_VIDEOS = """
 SELECT
-    Video."id" AS "video_id",
-    Camera."location" AS "location",
-    Period."name" AS "period",
-    Video."camera_id" AS "camera",
-    Video."name" AS "video_name"
+    Video.`id` AS `video_id`,
+    Camera.`location` AS `location`,
+    Period.`name` AS `period`,
+    Video.`camera_id` AS `camera`,
+    Video.`name` AS `video_name`
 FROM Video
-INNER JOIN Camera ON Camera."id" = Video."camera_id"
-INNER JOIN Period ON Period."id" = Video."period_id"
-ORDER BY "location", "period", "camera", "video_name"
+INNER JOIN Camera ON Camera.`id` = Video.`camera_id`
+INNER JOIN Period ON Period.`id` = Video.`period_id`
+ORDER BY `location`, `period`, `camera`, `video_name`
 """.strip()
 
 
@@ -54,27 +54,27 @@ QUERY_VIDEO_COUNT = "SELECT COUNT(*) FROM Video"
 
 QUERY_DETECTIONS = """
 SELECT
-    Detection."id" AS "detection_id",
-    (Detection."frame_number" - 1) AS "frame_number",
-    "score",
-    "category",
-    "x1", "y1",
-    "x2", "y2"
+    Detection.`id` AS `detection_id`,
+    (Detection.`frame_number` - 1) AS `frame_number`,
+    `score`,
+    `category`,
+    `x1`, `y1`,
+    `x2`, `y2`
 FROM Detection
-INNER JOIN Tracklet ON Tracklet."id" = Detection."track_id"
-INNER JOIN Video ON Video."id" = Tracklet."video_id"
-WHERE Video."id" = ?
-ORDER BY "frame_number"
+INNER JOIN Tracklet ON Tracklet.`id` = Detection.`track_id`
+INNER JOIN Video ON Video.`id` = Tracklet.`video_id`
+WHERE Video.`id` = %s
+ORDER BY `frame_number`
 """.strip()
 
 INSERT_ATTRIBUTES = f"""
-INSERT INTO "Attributes" (
-  "detection_id",
-  "appearance",
-  "color",
-  "type"
+INSERT INTO `Attributes` (
+  `detection_id`,
+  `appearance`,
+  `color`,
+  `type`
 )
-VALUES ({', '.join('?' * 4)})
+VALUES ({', '.join(['%s'] * 4)})
 """
 
 
@@ -137,7 +137,7 @@ def queryDetections(database, video_id):
     '''
     current_frame = 0
     detections = list()
-    for (id, frame_number, score, category, x1, y1, x2, y2) in database(QUERY_DETECTIONS, (video_id,)):
+    for (id, frame_number, score, category, x1, y1, x2, y2) in database.query(QUERY_DETECTIONS, (video_id,), buffered=True):
         if frame_number != current_frame:
             yield (current_frame, detections)
             current_frame = frame_number
@@ -158,7 +158,7 @@ def saveCrop(detection, frame):
     cv.imwrite(f'{detection.id}.png', frame[y1:y2, x1:x2])
 
 
-def extractFeatures(database, cfg, overwrite):
+def extractFeatures(database, cfg):
     r'''Extract appearance vector and attributes from detected vehicles, writing results to the database.
     '''
     if len(cfg.SYSTEM.GPU_IDS) == 0:
@@ -171,17 +171,17 @@ def extractFeatures(database, cfg, overwrite):
     print('Loading attribute extractor...')
     attributes = AttributeExtractor(device, cfg)
 
-    if overwrite:
-        with database:
-            database('DELETE FROM "Attributes"')
+    with database.transaction() as cursor:
+        cursor.execute('TRUNCATE `Attributes`')
 
     print('Querying database...')
-    (len_videos,) = database(QUERY_VIDEO_COUNT).fetchone()
-    for (video_id, location, period, camera, video_name) in tqdm(database(QUERY_VIDEOS), total=len_videos, desc='Videos', position=0):
-        with database:
+    (len_videos,) = database.queryone(QUERY_VIDEO_COUNT)
+    for (video_id, location, period, camera, video_name) in tqdm(database.query(QUERY_VIDEOS, buffered=True), total=len_videos, desc='Videos', position=0):
+        with database.transaction() as cursor:
             video = VideoDecoder(path_cameras / location / period / f'{camera:02}' / f'{video_name}.mp4', device=device, output_dtype=torch.float32)
             len_video = len(video)
 
+            records = list()
             with tqdm(total=len_video, desc=video_name, position=1, leave=False) as video_bar:
                 for (frame_number, detections) in queryDetections(database, video_id):
                     video_bar.n = min(frame_number, len_video)
@@ -196,10 +196,16 @@ def extractFeatures(database, cfg, overwrite):
                     attributes.extract(video[frame_number], detections)
 
                     for detection in detections:
-                        vehicle_appearance = detection.appearance
-                        vehicle_color = detection.attributes['color']
-                        vehicle_type = detection.attributes['type']
-                        database(INSERT_ATTRIBUTES, (detection.id, vehicle_appearance.tobytes(), vehicle_color.tobytes(), vehicle_type.tobytes()))
+                        vehicle_appearance = detection.appearance.tobytes()
+                        vehicle_color = detection.attributes['color'].tobytes()
+                        vehicle_type = detection.attributes['type'].tobytes()
+                        records.append((detection.id, vehicle_appearance, vehicle_color, vehicle_type))
+
+
+            with tqdm(total=len(records), desc='Committing...', position=1, leave=False) as commit_bar:
+                for batch in batched(records, 1000):
+                    cursor.executemany(INSERT_ATTRIBUTES, batch)
+                    commit_bar.update(len(batch))
 
 
 def main():
@@ -207,7 +213,6 @@ def main():
     '''
     parser = ArgumentParser()
     parser.add_argument("--config", help="config yaml file", default='extract_attributes.yaml')
-    parser.add_argument('--overwrite', action='store_true')
     args = parser.parse_args()
 
     cfg = get_cfg_defaults()
@@ -216,7 +221,7 @@ def main():
     cfg.freeze()
 
     with closing(Database(cfg.PATH_DATABASE)) as database:
-        extractFeatures(database, cfg, args.overwrite)
+        extractFeatures(database, cfg)
 
 
 main()

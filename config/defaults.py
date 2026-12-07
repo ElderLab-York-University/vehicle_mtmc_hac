@@ -44,7 +44,7 @@ C.FONTSIZE = 11
 C.PATH_CAMERAS = '/mnt/nas01/vol01/EmeryVillage/Mobility/Intersections/Cameras'
 
 # Path to the database file
-C.PATH_DATABASE = 'data/viewsai.sqlite'
+C.PATH_DATABASE = 'data/connection.yaml'
 
 ################################################################################
 # MOT (single camera tracking) config
