@@ -1,4 +1,7 @@
+SYSTEM:
+  GPU_IDS: [1]
 MOT:
+  LOCATION: "Weston-Finch"
   REID_MODEL_OPTS: "models/resnet50_mixstyle/opts.yaml"
   REID_MODEL_CKPT: "models/resnet50_mixstyle/net_19.pth"
   REID_FP16: false

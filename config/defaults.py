@@ -44,12 +44,15 @@ C.FONTSIZE = 11
 C.PATH_CAMERAS = '/mnt/nas01/vol01/EmeryVillage/Mobility/Intersections/Cameras'
 
 # Path to the database file
-C.PATH_DATABASE = 'data/connection.yaml'
+C.PATH_DATABASE = 'data/connection.txt'
 
 ################################################################################
 # MOT (single camera tracking) config
 ################################################################################
 C.MOT = CN()
+
+# location where the videos were recorded
+C.MOT.LOCATION = None
 
 # video input for tracking (to be overridden)
 # absolute  or relative to the project ROOT_DIR
@@ -98,7 +101,7 @@ C.MOT.ONLINE_VIDEO_OUTPUT = False
 C.MOT.VIDEO_OUTPUT = False
 
 # minimum number of bounding boxes per track
-C.MOT.MIN_FRAMES = 10
+C.MOT.MIN_FRAMES = 15
 
 # list of dicts of feature_name:model_path format describing static feature extracting models
 # A model can be:
@@ -144,9 +147,14 @@ C.MTMC.PICKLED_TRACKLETS = []
 # values: ('average', 'single', 'complete', 'mean_feature')
 C.MTMC.LINKAGE = 'average'
 
-# minimum cosine similarity for merging in MTMC phase (the algorithm terminates under this)
-C.MTMC.MIN_SIM = 0.5
+# minimum similarity for merging in MTMC phase (the algorithm terminates under this)
+C.MTMC.MIN_SIMILARITY = 0.5
 
+# maximum distance between tracks (tracks farther away than this are not considered for merging)
+C.MTMC.MAX_DISTANCE = 10.0
+
+# weight of appearance relative to distance when computing track similarity
+C.MTMC.APPEARANCE_WEIGHT = 0.5
 
 ################################################################################
 # Express config to run MOT on all cameras then MTMC automagically

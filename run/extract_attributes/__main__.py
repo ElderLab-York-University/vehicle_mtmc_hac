@@ -30,6 +30,7 @@ from tqdm import tqdm
 from yacs.config import CfgNode
 
 from argparse import ArgumentParser
+from collections import defaultdict
 from contextlib import closing
 from itertools import batched
 from pathlib import Path
@@ -37,48 +38,110 @@ from pathlib import Path
 
 QUERY_VIDEOS = """
 SELECT
-    Video.`id` AS `video_id`,
-    Camera.`location` AS `location`,
-    Period.`name` AS `period`,
-    Video.`camera_id` AS `camera`,
-    Video.`name` AS `video_name`
-FROM Video
-INNER JOIN Camera ON Camera.`id` = Video.`camera_id`
-INNER JOIN Period ON Period.`id` = Video.`period_id`
-ORDER BY `location`, `period`, `camera`, `video_name`
+    "Video"."id" AS "video_id",
+    "Period"."name" AS "period",
+    "Video"."camera_id" AS "camera",
+    "Video"."name" AS "video_name"
+FROM "Video"
+INNER JOIN "Camera" ON "Camera"."id" = "Video"."camera_id"
+INNER JOIN "Period" ON "Period"."id" = "Video"."period_id"
+WHERE "Camera"."location" = %s
+ORDER BY "location", "period", "video_name", "camera"
 """.strip()
-
-
-QUERY_VIDEO_COUNT = "SELECT COUNT(*) FROM Video"
-
 
 QUERY_DETECTIONS = """
 SELECT
-    Detection.`id` AS `detection_id`,
-    (Detection.`frame_number` - 1) AS `frame_number`,
-    `score`,
-    `category`,
-    `x1`, `y1`,
-    `x2`, `y2`
-FROM Detection
-INNER JOIN Tracklet ON Tracklet.`id` = Detection.`track_id`
-INNER JOIN Video ON Video.`id` = Tracklet.`video_id`
-WHERE Video.`id` = %s
-ORDER BY `frame_number`
+    "Detection"."id" AS "detection_id",
+    "Detection"."tracklet_id",
+    ("Detection"."frame_number" - 1) AS "frame_number",
+    "score",
+    "category",
+    "x1", "y1",
+    "x2", "y2"
+FROM "Detection"
+INNER JOIN "Tracklet" ON "Tracklet"."id" = "Detection"."tracklet_id"
+INNER JOIN "Video" ON "Video"."id" = "Tracklet"."video_id"
+WHERE "Video"."id" = %s
+ORDER BY "frame_number"
 """.strip()
 
 INSERT_ATTRIBUTES = f"""
-INSERT INTO `Attributes` (
-  `detection_id`,
-  `appearance`,
-  `color`,
-  `type`
+INSERT INTO "Attributes" (
+    "tracklet_id",
+    "appearance",
+    "color",
+    "type"
 )
 VALUES ({', '.join(['%s'] * 4)})
 """
 
 
-class AttributeExtractor:
+class Attributes:
+    r'''Tracklet attributes.
+    '''
+    def __init__(self):
+        r'''Create a new set of tracklet attributes.
+        '''
+        self.__appearance = list()
+        self.__color = list()
+        self.__type = list()
+
+    def __iadd__(self, detection):
+        r'''Update tracklet attributes with data from a detection.
+        '''
+        self.__appearance.append(detection.appearance)
+        self.__color.append(detection.attributes['color'])
+        self.__type.append(detection.attributes['type'])
+        return self
+
+    @property
+    def appearance(self):
+        r'''Return the tracklet's appearance vector.
+        '''
+        return np.mean(self.__appearance, axis=0)
+
+    @property
+    def color(self):
+        r'''Return the tracklet's vehicle color vector.
+        '''
+        return np.mean(self.__color, axis=0)
+
+    @property
+    def type(self):
+        r'''Return the tracklet's vehicle type vector.
+        '''
+        return np.mean(self.__type, axis=0)
+
+
+class AttributesBuilder:
+    r'''Logic to build a collection of attribute sets.
+    '''
+    def __init__(self):
+        r'''Create a new attribute set collector.
+        '''
+        self.__attributes = defaultdict(Attributes)
+
+    def __iadd__(self, detections):
+        r'''Add a new set of attributes to the collection.
+        '''
+        for detection in detections:
+            self.__attributes[detection.tracklet_id] += detection
+
+        return self
+
+    def __iter__(self):
+        r'''Iterate over constructed attribute sets.
+        '''
+        for (tracklet_id, attributes) in self.__attributes.items():
+            yield (tracklet_id, attributes.appearance.tobytes(), attributes.color.tobytes(), attributes.type.tobytes())
+
+    def __len__(self):
+        r'''Return the number of attribute sets accumulated.
+        '''
+        return len(self.__attributes)
+
+
+class AttributesExtractor:
     r'''Extract static attributes and re-ID features for detections.
     '''
     def __init__(self, device: torch.device, cfg: CfgNode):
@@ -116,8 +179,7 @@ class AttributeExtractor:
             cfg.MOT.ATTRIBUTE_INFER_BATCHSIZE,
         )
 
-
-    def extract(self, frame: torch.Tensor, detections: list[Detection]):
+    def __call__(self, frame: torch.Tensor, detections: list[Detection]):
         r'''Extract static attributes for detections in a BGR uint8 image.
         '''
         boxes = [detection.corners for detection in detections]
@@ -135,27 +197,14 @@ class AttributeExtractor:
 def queryDetections(database, video_id):
     r'''Return the detection bounding boxes in a particular video frame, along with their ID's.
     '''
-    current_frame = 0
-    detections = list()
-    for (id, frame_number, score, category, x1, y1, x2, y2) in database.query(QUERY_DETECTIONS, (video_id,), buffered=True):
-        if frame_number != current_frame:
-            yield (current_frame, detections)
-            current_frame = frame_number
-            detections = list()
+    detections = defaultdict(list)
+    for (id, tracklet_id, frame_number, score, category, x1, y1, x2, y2) in database.query(QUERY_DETECTIONS, (video_id,)):
+        detection = Detection(id, [x1, y1, x2, y2], score, category)
+        detection.tracklet_id = tracklet_id
 
-        detections.append(Detection(id, [x1, y1, x2, y2], score, category))
+        detections[frame_number].append(detection)
 
-    yield (current_frame, detections)
-
-
-def saveCrop(detection, frame):
-    (x, y, w, h) = detection.tlwh
-    x1 = int(x)
-    y1 = int(y)
-    x2 = int(x + w)
-    y2 = int(y + h)
-
-    cv.imwrite(f'{detection.id}.png', frame[y1:y2, x1:x2])
+    return sorted(detections.items(), key=lambda x: x[0])
 
 
 def extractFeatures(database, cfg):
@@ -169,50 +218,38 @@ def extractFeatures(database, cfg):
     path_cameras = Path(cfg.PATH_CAMERAS)
 
     print('Loading attribute extractor...')
-    attributes = AttributeExtractor(device, cfg)
+    extract_attributes = AttributesExtractor(device, cfg)
 
     with database.transaction() as cursor:
-        cursor.execute('TRUNCATE `Attributes`')
+        cursor.execute('TRUNCATE "Attributes"')
 
-    print('Querying database...')
-    (len_videos,) = database.queryone(QUERY_VIDEO_COUNT)
-    for (video_id, location, period, camera, video_name) in tqdm(database.query(QUERY_VIDEOS, buffered=True), total=len_videos, desc='Videos', position=0):
-        with database.transaction() as cursor:
-            video = VideoDecoder(path_cameras / location / period / f'{camera:02}' / f'{video_name}.mp4', device=device, output_dtype=torch.float32)
+    location = cfg.MOT.LOCATION
+    path_location = path_cameras / location
+    print(f'Extracting attributes from {location} videos...')
+
+    with tqdm(database.queryAll(QUERY_VIDEOS, (location,)), position=0) as videos:
+        for (video_id, period, camera, video_name) in videos:
+            videos.set_description(f'{period}/{camera:02}')
+            video = VideoDecoder(path_location / period / f'{camera:02}' / f'{video_name}.mp4', device=device, output_dtype=torch.float32)
             len_video = len(video)
 
-            records = list()
-            with tqdm(total=len_video, desc=video_name, position=1, leave=False) as video_bar:
-                for (frame_number, detections) in queryDetections(database, video_id):
-                    video_bar.n = min(frame_number, len_video)
-                    video_bar.refresh()
+            attributes = AttributesBuilder()
+            video_detections = queryDetections(database, video_id)
+            for (frame_number, detections) in tqdm(video_detections, desc=video_name, position=1, leave=False):
+                if frame_number >= len_video:
+                    break
 
-                    if frame_number >= len_video:
-                        break
+                attributes += extract_attributes(video[frame_number], detections)
 
-                    if not detections:
-                        continue
-
-                    attributes.extract(video[frame_number], detections)
-
-                    for detection in detections:
-                        vehicle_appearance = detection.appearance.tobytes()
-                        vehicle_color = detection.attributes['color'].tobytes()
-                        vehicle_type = detection.attributes['type'].tobytes()
-                        records.append((detection.id, vehicle_appearance, vehicle_color, vehicle_type))
-
-
-            with tqdm(total=len(records), desc='Committing...', position=1, leave=False) as commit_bar:
-                for batch in batched(records, 1000):
-                    cursor.executemany(INSERT_ATTRIBUTES, batch)
-                    commit_bar.update(len(batch))
+            with database.transaction() as cursor:
+                cursor.executemany(INSERT_ATTRIBUTES, attributes)
 
 
 def main():
     r'''Main entry point.
     '''
     parser = ArgumentParser()
-    parser.add_argument("--config", help="config yaml file", default='extract_attributes.yaml')
+    parser.add_argument("--config", help="config yaml file", default='extract_attributes_weston_sheppard.yaml')
     args = parser.parse_args()
 
     cfg = get_cfg_defaults()
