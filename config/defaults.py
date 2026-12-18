@@ -51,6 +51,9 @@ C.PATH_DATABASE = 'data/connection.txt'
 ################################################################################
 C.MOT = CN()
 
+# ground plane tracking boundaries
+C.MOT.BOUNDARIES = [-1e6, -1e6, 1e6, 1e6]
+
 # location where the videos were recorded
 C.MOT.LOCATION = None
 
@@ -150,11 +153,14 @@ C.MTMC.LINKAGE = 'average'
 # minimum similarity for merging in MTMC phase (the algorithm terminates under this)
 C.MTMC.MIN_SIMILARITY = 0.5
 
+# minimum number of concurrent positions for tracklets to be considered for merging
+C.MTMC.MIN_CONCURRENCY = 3
+
 # maximum distance between tracks (tracks farther away than this are not considered for merging)
 C.MTMC.MAX_DISTANCE = 10.0
 
 # weight of appearance relative to distance when computing track similarity
-C.MTMC.APPEARANCE_WEIGHT = 0.5
+C.MTMC.APPEARANCE_WEIGHT = 0.6
 
 ################################################################################
 # Express config to run MOT on all cameras then MTMC automagically

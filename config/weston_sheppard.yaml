@@ -1,7 +1,8 @@
 SYSTEM:
-  GPU_IDS: [1]
+  GPU_IDS: [0]
 MOT:
-  LOCATION: "Weston-Finch"
+  BOUNDARIES: [50.0, 50.0, 150.0, 125.0]
+  LOCATION: "Weston-Sheppard"
   REID_MODEL_OPTS: "models/resnet50_mixstyle/opts.yaml"
   REID_MODEL_CKPT: "models/resnet50_mixstyle/net_19.pth"
   REID_FP16: false
