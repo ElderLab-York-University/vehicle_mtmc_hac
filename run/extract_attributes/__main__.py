@@ -36,20 +36,35 @@ from itertools import batched
 from pathlib import Path
 
 
-QUERY_VIDEOS = """
+DELETE_ATTRIBUTES = '''
+DELETE FROM "Attributes"
+USING
+  "Tracklet",
+  "Location",
+  "Camera",
+  "Video"
+WHERE "Attributes"."tracklet_id" = "Tracklet"."id"
+  AND "Video"."id" = "Tracklet"."video_id"
+  AND "Video"."camera_id" = "Camera"."id"
+  AND "Camera"."location_id" = "Location"."id"
+  AND "Location"."name" = %s
+'''.strip()
+
+QUERY_VIDEOS = '''
 SELECT
     "Video"."id" AS "video_id",
     "Period"."name" AS "period",
     "Video"."camera_id" AS "camera",
     "Video"."name" AS "video_name"
 FROM "Video"
-INNER JOIN "Camera" ON "Camera"."id" = "Video"."camera_id"
 INNER JOIN "Period" ON "Period"."id" = "Video"."period_id"
-WHERE "Camera"."location" = %s
-ORDER BY "location", "period", "video_name", "camera"
-""".strip()
+INNER JOIN "Camera" ON "Camera"."id" = "Video"."camera_id"
+INNER JOIN "Location" ON "Location"."id" = "Camera"."location_id"
+WHERE "Location"."name" = %s
+ORDER BY "period", "video_name", "camera"
+'''.strip()
 
-QUERY_DETECTIONS = """
+QUERY_DETECTIONS = '''
 SELECT
     "Detection"."id" AS "detection_id",
     "Detection"."tracklet_id",
@@ -60,10 +75,12 @@ SELECT
     "x2", "y2"
 FROM "Detection"
 INNER JOIN "Tracklet" ON "Tracklet"."id" = "Detection"."tracklet_id"
+LEFT OUTER JOIN "Attributes" ON "Attributes"."tracklet_id" = "Tracklet"."id"
 INNER JOIN "Video" ON "Video"."id" = "Tracklet"."video_id"
 WHERE "Video"."id" = %s
+  AND "Attributes"."color" IS NULL
 ORDER BY "frame_number"
-""".strip()
+'''.strip()
 
 INSERT_ATTRIBUTES = f"""
 INSERT INTO "Attributes" (
@@ -207,7 +224,7 @@ def queryDetections(database, video_id):
     return sorted(detections.items(), key=lambda x: x[0])
 
 
-def extractFeatures(database, cfg):
+def extractFeatures(database, cfg, overwrite):
     r'''Extract appearance vector and attributes from detected vehicles, writing results to the database.
     '''
     if len(cfg.SYSTEM.GPU_IDS) == 0:
@@ -220,10 +237,12 @@ def extractFeatures(database, cfg):
     print('Loading attribute extractor...')
     extract_attributes = AttributesExtractor(device, cfg)
 
-    with database.transaction() as cursor:
-        cursor.execute('TRUNCATE "Attributes"')
-
     location = cfg.MOT.LOCATION
+
+    if overwrite:
+        with database.transaction() as cursor:
+            cursor.execute(DELETE_ATTRIBUTES, (location,))
+
     path_location = path_cameras / location
     print(f'Extracting attributes from {location} videos...')
 
@@ -249,7 +268,8 @@ def main():
     r'''Main entry point.
     '''
     parser = ArgumentParser()
-    parser.add_argument("--config", help="config yaml file", default='extract_attributes_weston_sheppard.yaml')
+    parser.add_argument('config')
+    parser.add_argument('--overwrite', action='store_true')
     args = parser.parse_args()
 
     cfg = get_cfg_defaults()
@@ -258,7 +278,7 @@ def main():
     cfg.freeze()
 
     with closing(Database(cfg.PATH_DATABASE)) as database:
-        extractFeatures(database, cfg)
+        extractFeatures(database, cfg, args.overwrite)
 
 
 main()
